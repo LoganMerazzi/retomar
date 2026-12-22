@@ -1,0 +1,7 @@
+[Unit]
+Description=retomar: snapshot windows, Chrome tabs and Claude sessions
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/retomar save

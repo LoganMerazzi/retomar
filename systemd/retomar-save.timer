@@ -1,0 +1,11 @@
+[Unit]
+Description=retomar: periodic session snapshot
+PartOf=graphical-session.target
+
+[Timer]
+OnActiveSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=graphical-session.target

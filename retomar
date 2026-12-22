@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""retomar - snapshot the desktop session (Hyprland windows, Chrome tabs,
+herdr terminals, Claude Code sessions) so it can be reopened after a reboot.
+
+Subcommands:
+  save    write a snapshot to $XDG_STATE_HOME/retomar
+  show    summarize a snapshot (default: the latest)
+"""
+
+import glob
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "retomar"
+SNAP_DIR = STATE_DIR / "snapshots"
+KEEP_SNAPSHOTS = 50
+CHROME_DIR = HOME / ".config/google-chrome"
+HERDR_STATE = HOME / ".local/state/herdr-core/default/terminals.json"
+
+
+# ---------------------------------------------------------------- helpers
+
+def run_json(*cmd):
+    try:
+        return json.loads(subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout)
+    except Exception:
+        return None
+
+
+def read(path, binary=False):
+    try:
+        with open(path, "rb" if binary else "r") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+class Procs:
+    """Snapshot of /proc: parent links, cmdlines, cwds."""
+
+    def __init__(self):
+        self.ppid, self.children = {}, {}
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            stat = read(f"/proc/{d}/stat")
+            if not stat:
+                continue
+            # comm may contain spaces/parens: split after the last ')'
+            fields = stat.rsplit(")", 1)[1].split()
+            pid, ppid = int(d), int(fields[1])
+            self.ppid[pid] = ppid
+            self.children.setdefault(ppid, []).append(pid)
+
+    def descendants(self, pid):
+        out, stack = [], list(self.children.get(pid, []))
+        while stack:
+            p = stack.pop()
+            out.append(p)
+            stack.extend(self.children.get(p, []))
+        return out
+
+    @staticmethod
+    def cmdline(pid):
+        raw = read(f"/proc/{pid}/cmdline", binary=True) or b""
+        return [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+
+    @staticmethod
+    def cwd(pid):
+        try:
+            return os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            return None
+
+    @staticmethod
+    def env(pid, key):
+        raw = read(f"/proc/{pid}/environ", binary=True) or b""
+        prefix = key.encode() + b"="
+        for item in raw.split(b"\0"):
+            if item.startswith(prefix):
+                return item[len(prefix):].decode(errors="replace")
+        return None
+
+
+# ---------------------------------------------------------------- claude
+
+def claude_session(pid):
+    """Claude Code writes <config>/sessions/<pid>.json while it runs."""
+    config = Procs.env(pid, "CLAUDE_CONFIG_DIR") or str(HOME / ".claude")
+    data = read(f"{config}/sessions/{pid}.json")
+    if not data:
+        return None
+    try:
+        s = json.loads(data)
+    except json.JSONDecodeError:
+        return None
+    return {
+        "pid": pid,
+        "session_id": s.get("sessionId"),
+        "name": s.get("name"),
+        "cwd": s.get("cwd"),
+        "status": s.get("status"),
+        "config_dir": config if config != str(HOME / ".claude") else None,
+        "argv": Procs.cmdline(pid),
+    }
+
+
+def claude_sessions_under(procs, pid):
+    found = []
+    for p in [pid] + procs.descendants(pid):
+        s = claude_session(p)
+        if s:
+            found.append(s)
+    return found
+
+
+# ---------------------------------------------------------------- chrome
+
+class Pickle:
+    """Minimal reader for Chromium base::Pickle payloads."""
+
+    def __init__(self, data):
+        self.data, self.pos = data, 4  # skip the uint32 payload-size header
+
+    def _align(self):
+        self.pos += (-self.pos) % 4
+
+    def int(self):
+        v = struct.unpack_from("<i", self.data, self.pos)[0]
+        self.pos += 4
+        return v
+
+    def string(self):
+        n = self.int()
+        v = self.data[self.pos:self.pos + n].decode("utf-8", "replace")
+        self.pos += n
+        self._align()
+        return v
+
+    def string16(self):
+        n = self.int()
+        v = self.data[self.pos:self.pos + 2 * n].decode("utf-16-le", "replace")
+        self.pos += 2 * n
+        self._align()
+        return v
+
+
+# SNSS command ids (chrome/browser/sessions/session_service_commands.cc)
+CMD_SET_TAB_WINDOW = 0
+CMD_SET_TAB_INDEX = 2
+CMD_UPDATE_NAV = 6
+CMD_SET_SELECTED_NAV = 7
+CMD_SET_SELECTED_TAB = 8
+CMD_SET_WINDOW_TYPE = 9
+CMD_SET_PINNED = 12
+CMD_SET_WINDOW_APP_NAME = 15
+CMD_TAB_CLOSED = 16
+CMD_WINDOW_CLOSED = 17
+CMD_SET_ACTIVE_WINDOW = 20
+CMD_SET_WINDOW_USER_TITLE = 31
+
+WINDOW_TYPES = {0: "normal", 1: "popup", 2: "app", 3: "devtools", 4: "app_popup"}
+
+
+def parse_snss(path):
+    data = read(path, binary=True)
+    if not data or data[:4] != b"SNSS":
+        return None
+    windows, tabs, active = {}, {}, None
+
+    def win(wid):
+        return windows.setdefault(wid, {"selected": 0, "type": 0, "app": None, "title": None})
+
+    def tab(tid):
+        return tabs.setdefault(tid, {"window": None, "index": 0, "navs": {}, "selected": 0, "pinned": False})
+
+    pos = 8
+    while pos + 2 <= len(data):
+        size = struct.unpack_from("<H", data, pos)[0]
+        pos += 2
+        if size == 0 or pos + size > len(data):
+            break
+        cmd, body = data[pos], data[pos + 1:pos + size]
+        pos += size
+        try:
+            ints = lambda n: struct.unpack_from(f"<{n}i", body)
+            if cmd == CMD_SET_TAB_WINDOW:
+                wid, tid = ints(2)
+                tab(tid)["window"] = wid
+                win(wid)
+            elif cmd == CMD_SET_TAB_INDEX:
+                tid, idx = ints(2)
+                tab(tid)["index"] = idx
+            elif cmd == CMD_UPDATE_NAV:
+                p = Pickle(body)
+                tid, idx = p.int(), p.int()
+                url, title = p.string(), p.string16()
+                tab(tid)["navs"][idx] = {"url": url, "title": title}
+            elif cmd == CMD_SET_SELECTED_NAV:
+                tid, idx = ints(2)
+                tab(tid)["selected"] = idx
+            elif cmd == CMD_SET_SELECTED_TAB:
+                wid, idx = ints(2)
+                win(wid)["selected"] = idx
+            elif cmd == CMD_SET_WINDOW_TYPE:
+                wid, typ = ints(2)
+                win(wid)["type"] = typ
+            elif cmd == CMD_SET_PINNED:
+                tid = ints(1)[0]
+                tab(tid)["pinned"] = bool(body[4])
+            elif cmd == CMD_SET_WINDOW_APP_NAME:
+                p = Pickle(body)
+                wid = p.int()
+                win(wid)["app"] = p.string()
+            elif cmd == CMD_SET_WINDOW_USER_TITLE:
+                p = Pickle(body)
+                wid = p.int()
+                win(wid)["title"] = p.string() or None
+            elif cmd == CMD_TAB_CLOSED:
+                tabs.pop(ints(1)[0], None)
+            elif cmd == CMD_WINDOW_CLOSED:
+                windows.pop(ints(1)[0], None)
+            elif cmd == CMD_SET_ACTIVE_WINDOW:
+                active = ints(1)[0]
+        except (struct.error, IndexError):
+            continue
+
+    out = []
+    for wid, w in windows.items():
+        wtabs = sorted((t for t in tabs.values() if t["window"] == wid and t["navs"]),
+                       key=lambda t: t["index"])
+        if not wtabs:
+            continue
+        items = []
+        for t in wtabs:
+            nav = t["navs"].get(t["selected"]) or t["navs"][max(t["navs"])]
+            items.append({"url": nav["url"], "title": nav["title"], "pinned": t["pinned"]})
+        sel = min(max(w["selected"], 0), len(items) - 1)
+        out.append({
+            "type": WINDOW_TYPES.get(w["type"], w["type"]),
+            "app": w["app"],
+            "user_title": w["title"],
+            "active": wid == active,
+            "selected_tab": sel,
+            "tabs": items,
+        })
+    return out
+
+
+def chrome_state():
+    profiles = []
+    local_state = read(CHROME_DIR / "Local State")
+    names = ["Default"]
+    if local_state:
+        try:
+            names = list(json.loads(local_state)["profile"]["info_cache"]) or names
+        except (KeyError, json.JSONDecodeError):
+            pass
+    for name in names:
+        files = sorted(glob.glob(str(CHROME_DIR / name / "Sessions" / "Session_*")),
+                       key=os.path.getmtime)
+        if not files:
+            continue
+        windows = parse_snss(files[-1])
+        if windows is not None:
+            profiles.append({"profile": name, "source": files[-1], "windows": windows})
+    return profiles
+
+
+# ---------------------------------------------------------------- herdr
+
+def herdr_state(procs):
+    data = read(HERDR_STATE)
+    if not data:
+        return None
+    terms = []
+    for t in json.loads(data).get("terminals", {}).values():
+        if t.get("state") != "live":
+            continue
+        root = (t.get("resume") or {}).get("root", {}).get("pid") or t.get("pid")
+        fg = t.get("foreground") or {}
+        terms.append({
+            "address": t.get("address"),
+            "space": t.get("labels", {}).get("herdr.space"),
+            "tab": t.get("labels", {}).get("herdr.tab"),
+            "where": t.get("labels", {}).get("where"),
+            "cwd": fg.get("cwd") or t.get("last_cwd") or t.get("cwd"),
+            "argv": t.get("argv"),
+            "foreground": fg.get("argv"),
+            "claude": claude_sessions_under(procs, root) if root else [],
+        })
+    return {"terminals": terms}
+
+
+# ---------------------------------------------------------------- hyprland
+
+def desktop_entries():
+    """Map lowercase StartupWMClass / desktop-file stem -> desktop file id."""
+    dirs = [os.environ.get("XDG_DATA_HOME", str(HOME / ".local/share"))]
+    dirs += os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")
+    index = {}
+    for d in reversed(dirs):  # user entries win
+        for f in glob.glob(f"{d}/applications/*.desktop"):
+            fid = os.path.basename(f)
+            index[fid[:-8].lower()] = fid
+            for line in (read(f) or "").splitlines():
+                if line.startswith("StartupWMClass="):
+                    index[line.split("=", 1)[1].strip().lower()] = fid
+    return index
+
+
+TERMINALS = {"com.mitchellh.ghostty", "org.omarchy.agent", "alacritty", "kitty", "foot"}
+
+
+def windows_state(procs):
+    clients = run_json("hyprctl", "clients", "-j") or []
+    desktop = desktop_entries()
+    pid_windows = {}
+    for c in clients:
+        pid_windows.setdefault(c["pid"], []).append(c["address"])
+    out = []
+    for c in sorted(clients, key=lambda c: c.get("focusHistoryID", 0)):
+        if not c.get("mapped", True) or not c.get("class"):
+            continue
+        pid, cls = c["pid"], c["class"]
+        w = {
+            "address": c["address"],
+            "class": cls,
+            "initial_class": c.get("initialClass"),
+            "title": c.get("title"),
+            "workspace": c["workspace"]["name"],
+            "monitor": c.get("monitor"),
+            "floating": c.get("floating"),
+            "fullscreen": c.get("fullscreen"),
+            "pinned": c.get("pinned"),
+            "at": c.get("at"),
+            "size": c.get("size"),
+            "focus_order": c.get("focusHistoryID"),
+            "pid": pid,
+            "argv": Procs.cmdline(pid),
+            "cwd": Procs.cwd(pid),
+            "desktop_file": desktop.get(cls.lower()) or desktop.get((c.get("initialClass") or "").lower()),
+        }
+        if cls.startswith("chrome-") and cls.endswith("-Default"):
+            # omarchy web apps: chrome-<host>__<path>-Default
+            host_path = cls[len("chrome-"):-len("-Default")]
+            host, _, path = host_path.partition("__")
+            w["kind"] = "webapp"
+            w["url"] = f"https://{host}/{path.replace('_', '/')}".rstrip("/") + "/"
+        elif cls == "google-chrome":
+            w["kind"] = "chrome"
+        elif cls == "herdr-app":
+            w["kind"] = "herdr"
+        elif cls in TERMINALS:
+            w["kind"] = "terminal"
+            # a single-instance terminal hosts many windows in one process;
+            # its child processes can only be tied to a window when it has one.
+            if len(pid_windows[pid]) == 1:
+                w["claude"] = claude_sessions_under(procs, pid)
+        out.append(w)
+    return out
+
+
+def monitors_state():
+    return [{"name": m["name"], "id": m["id"], "active_workspace": m["activeWorkspace"]["name"],
+             "special_workspace": m.get("specialWorkspace", {}).get("name") or None,
+             "focused": m.get("focused")}
+            for m in run_json("hyprctl", "monitors", "-j") or []]
+
+
+# ---------------------------------------------------------------- snapshot
+
+def take_snapshot():
+    procs = Procs()
+    snap = {
+        "version": 1,
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "boot_id": (read("/proc/sys/kernel/random/boot_id") or "").strip(),
+        "monitors": monitors_state(),
+        "windows": windows_state(procs),
+        "chrome": chrome_state(),
+        "herdr": herdr_state(procs),
+    }
+    # Tie chrome windows to Hyprland windows by the active tab's title.
+    titles = {w["title"]: w["address"] for w in snap["windows"] if w.get("kind") == "chrome"}
+    for prof in snap["chrome"]:
+        for cw in prof["windows"]:
+            if cw["type"] != "normal":
+                continue
+            t = cw["tabs"][cw["selected_tab"]]["title"]
+            for suffix in (" - Google Chrome", ""):
+                if t + suffix in titles:
+                    cw["hypr_address"] = titles[t + suffix]
+                    break
+    return snap
+
+
+def fingerprint(snap):
+    """Hash of what matters for restoring (ignores pids, times, titles that tick)."""
+    keep = {
+        "windows": [(w["class"], w["workspace"], w.get("url")) for w in snap["windows"]],
+        "chrome": [[t["url"] for t in cw["tabs"]] for p in snap["chrome"] for cw in p["windows"]],
+        "claude": sorted(s["session_id"] for s in iter_claude(snap)),
+        "herdr": [(t["address"], t["cwd"]) for t in (snap["herdr"] or {}).get("terminals", [])],
+    }
+    return hashlib.sha256(json.dumps(keep, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def iter_claude(snap):
+    for t in (snap.get("herdr") or {}).get("terminals", []):
+        yield from t.get("claude", [])
+    for w in snap["windows"]:
+        yield from w.get("claude", [])
+
+
+def save(_args):
+    snap = take_snapshot()
+    snap["fingerprint"] = fingerprint(snap)
+    SNAP_DIR.mkdir(parents=True, exist_ok=True)
+    latest = STATE_DIR / "latest.json"
+    prev = read(latest)
+    changed = not prev or json.loads(prev).get("fingerprint") != snap["fingerprint"]
+
+    tmp = STATE_DIR / ".latest.json.tmp"
+    tmp.write_text(json.dumps(snap, indent=2, ensure_ascii=False))
+    tmp.replace(latest)
+    if changed:
+        name = time.strftime("%Y%m%d-%H%M%S") + ".json"
+        (SNAP_DIR / name).write_text(latest.read_text())
+        for old in sorted(SNAP_DIR.glob("*.json"))[:-KEEP_SNAPSHOTS]:
+            old.unlink()
+    print(f"saved {latest}" + (" (new snapshot)" if changed else " (unchanged)"))
+
+
+def show(args):
+    path = Path(args[0]) if args else STATE_DIR / "latest.json"
+    snap = json.loads(path.read_text())
+    print(f"{snap['time']}  boot {snap['boot_id'][:8]}  fp {snap.get('fingerprint')}")
+    print("\nWindows:")
+    for w in snap["windows"]:
+        extra = w.get("url") or w.get("desktop_file") or " ".join(w["argv"][:1])
+        print(f"  [{w['workspace']:>16}] {w['class']:<34} {extra}")
+    for prof in snap["chrome"]:
+        print(f"\nChrome ({prof['profile']}):")
+        for cw in prof["windows"]:
+            label = cw["app"] or cw["type"]
+            mark = " -> " + cw["hypr_address"] if cw.get("hypr_address") else ""
+            print(f"  window {label}: {len(cw['tabs'])} tabs{mark}")
+            for i, t in enumerate(cw["tabs"]):
+                sel = "*" if i == cw["selected_tab"] else " "
+                print(f"    {sel} {t['title'][:60]:<60} {t['url'][:70]}")
+    if snap.get("herdr"):
+        print("\nHerdr terminals:")
+        for t in snap["herdr"]["terminals"]:
+            cl = "".join(f"  claude --resume {s['session_id']} ({s['name']})" for s in t["claude"])
+            print(f"  {t['address']:<5} {t['where'] or '':<14} {t['cwd']}{cl}")
+    others = [(w, s) for w in snap["windows"] for s in w.get("claude", [])]
+    if others:
+        print("\nClaude in terminal windows:")
+        for w, s in others:
+            print(f"  [{w['workspace']}] {w['class']}: --resume {s['session_id']} ({s['name']}) in {s['cwd']}")
+
+
+def main():
+    cmds = {"save": save, "show": show}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        print(__doc__.strip())
+        sys.exit(2)
+    cmds[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()

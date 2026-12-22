@@ -1,0 +1,12 @@
+[Unit]
+Description=retomar: reopen the last session at login
+After=graphical-session.target omarchy-browser-prewarm.service
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/retomar restore --login
+TimeoutStartSec=5min
+
+[Install]
+WantedBy=graphical-session.target

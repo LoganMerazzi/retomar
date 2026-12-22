@@ -1,0 +1,20 @@
+# retomar configuration: copy to ~/.config/retomar/config.toml.
+# Every key is optional; these are the defaults.
+
+[restore]
+on_login = true          # reopen the last session when you log in
+skip_games = true        # leave out windows Omarchy tags "game" (the launcher still opens)
+skip_classes = []        # regexes on the window class, e.g. ["^Spotify$"]
+claude = true            # resume Claude Code sessions (Herdr, Omarchy agent, terminals)
+window_timeout = 90      # seconds to wait for each window to appear
+notify = true            # desktop notification when restoring starts and ends
+
+[save]
+keep_snapshots = 50
+
+# Launchers that live in the tray: reopened if they were running, even without
+# a window. Process name = command to start it.
+[save.background_apps]
+steam = "steam -silent"
+heroic = "heroic"
+lutris = "lutris"

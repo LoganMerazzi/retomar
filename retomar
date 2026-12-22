@@ -1,35 +1,76 @@
 #!/usr/bin/env python3
-"""retomar - snapshot the desktop session (Hyprland windows, Chrome tabs,
-herdr terminals, Claude Code sessions) so it can be reopened after a reboot.
+"""retomar - reopen the desktop session (Hyprland windows, Chrome tabs,
+Herdr terminals, Claude Code sessions) after a reboot.
 
-Subcommands:
-  save    write a snapshot to $XDG_STATE_HOME/retomar
-  show    summarize a snapshot (default: the latest)
+Usage:
+  retomar save                     write a snapshot to $XDG_STATE_HOME/retomar
+  retomar show [file]              summarize a snapshot (default: the latest)
+  retomar restore [options]        reopen the last session from before this boot
+      --dry-run                    print the plan, launch nothing
+      --force                      run even if already restored this boot,
+                                   and accept a snapshot from this boot
+      --snapshot <file>            restore this snapshot instead
+      --only-new                   never reuse windows already open (testing)
+      --login                      called at login: obey restore.on_login
+
+Config: ~/.config/retomar/config.toml (see config.example.toml).
 """
 
 import glob
 import hashlib
 import json
 import os
+import re
+import shlex
+import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
+import tomllib
 from pathlib import Path
 
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "retomar"
 SNAP_DIR = STATE_DIR / "snapshots"
-KEEP_SNAPSHOTS = 50
+RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "retomar"
+CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "retomar/config.toml"
 CHROME_DIR = HOME / ".config/google-chrome"
 HERDR_STATE = HOME / ".local/state/herdr-core/default/terminals.json"
+
+DEFAULTS = {
+    "save": {
+        "keep_snapshots": 50,
+        # launchers kept running in the tray, reopened even without a window
+        "background_apps": {"steam": "steam -silent", "heroic": "heroic", "lutris": "lutris"},
+    },
+    "restore": {
+        "on_login": True,
+        "skip_games": True,        # windows Omarchy tags "game"
+        "skip_classes": [],        # regexes matched against the window class
+        "claude": True,            # resume Claude Code sessions
+        "window_timeout": 90,      # seconds to wait for each window to appear
+        "notify": True,
+    },
+}
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULTS))
+    if CONFIG_FILE.exists():
+        user = tomllib.loads(CONFIG_FILE.read_text())
+        for section, values in user.items():
+            if isinstance(values, dict) and isinstance(cfg.get(section), dict):
+                cfg[section].update(values)
+    return cfg
 
 
 # ---------------------------------------------------------------- helpers
 
 def run_json(*cmd):
     try:
-        return json.loads(subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout)
+        return json.loads(subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout)
     except Exception:
         return None
 
@@ -42,22 +83,25 @@ def read(path, binary=False):
         return None
 
 
+def log(msg):
+    print(msg, flush=True)
+
+
 class Procs:
-    """Snapshot of /proc: parent links, cmdlines, cwds."""
+    """Snapshot of /proc: parent links and command names."""
 
     def __init__(self):
-        self.ppid, self.children = {}, {}
+        self.children, self.comm = {}, {}
         for d in os.listdir("/proc"):
             if not d.isdigit():
                 continue
             stat = read(f"/proc/{d}/stat")
             if not stat:
                 continue
-            # comm may contain spaces/parens: split after the last ')'
-            fields = stat.rsplit(")", 1)[1].split()
-            pid, ppid = int(d), int(fields[1])
-            self.ppid[pid] = ppid
-            self.children.setdefault(ppid, []).append(pid)
+            # comm may contain spaces/parens: split around the outer parens
+            self.comm[int(d)] = stat[stat.index("(") + 1:stat.rindex(")")]
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+            self.children.setdefault(ppid, []).append(int(d))
 
     def descendants(self, pid):
         out, stack = [], list(self.children.get(pid, []))
@@ -66,6 +110,9 @@ class Procs:
             out.append(p)
             stack.extend(self.children.get(p, []))
         return out
+
+    def running(self, name):
+        return any(c == name for c in self.comm.values())
 
     @staticmethod
     def cmdline(pid):
@@ -76,6 +123,13 @@ class Procs:
     def cwd(pid):
         try:
             return os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            return None
+
+    @staticmethod
+    def exe(pid):
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
         except OSError:
             return None
 
@@ -116,9 +170,37 @@ def claude_sessions_under(procs, pid):
     found = []
     for p in [pid] + procs.descendants(pid):
         s = claude_session(p)
-        if s:
+        if s and s["session_id"]:
             found.append(s)
     return found
+
+
+# Flags worth carrying over to the resumed session.
+CLAUDE_FLAGS_VALUE = {"--permission-mode", "--model", "--add-dir", "--settings",
+                      "--mcp-config", "--plugin-dir", "--agent", "--effort"}
+CLAUDE_FLAGS = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+                "--verbose", "--chrome", "--ide"}
+
+
+def claude_command(s):
+    """Shell command that resumes session s in its folder."""
+    args, argv, i = [], s.get("argv") or [], 1
+    while i < len(argv):
+        a = argv[i]
+        flag = a.split("=", 1)[0]
+        if flag in CLAUDE_FLAGS:
+            args.append(a)
+        elif flag in CLAUDE_FLAGS_VALUE:
+            if "=" in a:
+                args.append(a)
+            elif i + 1 < len(argv):
+                args += [a, argv[i + 1]]
+                i += 1
+        i += 1
+    cmd = ["claude", *args, "--resume", s["session_id"]]
+    if s.get("config_dir"):
+        cmd = ["env", f"CLAUDE_CONFIG_DIR={s['config_dir']}", *cmd]
+    return f"cd -- {shlex.quote(s['cwd'] or str(HOME))} && {shlex.join(cmd)}"
 
 
 # ---------------------------------------------------------------- chrome
@@ -276,6 +358,10 @@ def chrome_state():
 
 # ---------------------------------------------------------------- herdr
 
+def hc_bin():
+    return shutil.which("hc") or shutil.which("herdr-core") or str(HOME / ".local/bin/herdr-core")
+
+
 def herdr_state(procs):
     data = read(HERDR_STATE)
     if not data:
@@ -301,12 +387,15 @@ def herdr_state(procs):
 
 # ---------------------------------------------------------------- hyprland
 
+def data_dirs():
+    dirs = [os.environ.get("XDG_DATA_HOME", str(HOME / ".local/share"))]
+    return dirs + os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")
+
+
 def desktop_entries():
     """Map lowercase StartupWMClass / desktop-file stem -> desktop file id."""
-    dirs = [os.environ.get("XDG_DATA_HOME", str(HOME / ".local/share"))]
-    dirs += os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")
     index = {}
-    for d in reversed(dirs):  # user entries win
+    for d in reversed(data_dirs()):  # user entries win
         for f in glob.glob(f"{d}/applications/*.desktop"):
             fid = os.path.basename(f)
             index[fid[:-8].lower()] = fid
@@ -316,7 +405,29 @@ def desktop_entries():
     return index
 
 
+def desktop_exec(fid):
+    """The Exec= command of a desktop file, without field codes."""
+    for d in data_dirs():
+        text = read(f"{d}/applications/{fid}")
+        if text is None:
+            continue
+        in_entry = False
+        for line in text.splitlines():
+            if line.startswith("["):
+                in_entry = line.strip() == "[Desktop Entry]"
+            elif in_entry and line.startswith("Exec="):
+                # drop field codes, and arguments built around one (--uri=%U)
+                return shlex.join(t for t in shlex.split(line[5:])
+                                  if not re.search(r"%[fFuUdDnNickvm]", t))
+    return None
+
+
 TERMINALS = {"com.mitchellh.ghostty", "org.omarchy.agent", "alacritty", "kitty", "foot"}
+AGENT_CLASS = "org.omarchy.agent"
+
+
+def window_tags(c):
+    return [t.rstrip("*") for t in c.get("tags", [])]
 
 
 def windows_state(procs):
@@ -330,11 +441,14 @@ def windows_state(procs):
         if not c.get("mapped", True) or not c.get("class"):
             continue
         pid, cls = c["pid"], c["class"]
+        tags = window_tags(c)
         w = {
             "address": c["address"],
             "class": cls,
             "initial_class": c.get("initialClass"),
             "title": c.get("title"),
+            "tags": tags,
+            "game": "game" in tags,
             "workspace": c["workspace"]["name"],
             "monitor": c.get("monitor"),
             "floating": c.get("floating"),
@@ -344,6 +458,7 @@ def windows_state(procs):
             "size": c.get("size"),
             "focus_order": c.get("focusHistoryID"),
             "pid": pid,
+            "exe": Procs.exe(pid),
             "argv": Procs.cmdline(pid),
             "cwd": Procs.cwd(pid),
             "desktop_file": desktop.get(cls.lower()) or desktop.get((c.get("initialClass") or "").lower()),
@@ -364,8 +479,21 @@ def windows_state(procs):
             # its child processes can only be tied to a window when it has one.
             if len(pid_windows[pid]) == 1:
                 w["claude"] = claude_sessions_under(procs, pid)
+                kids = procs.children.get(pid, [])
+                if kids:
+                    w["shell_cwd"] = Procs.cwd(kids[0])
+        else:
+            w["kind"] = "app"
         out.append(w)
     return out
+
+
+def background_state(procs, windows, cfg):
+    """Tray launchers (Steam, Heroic...) that run without a window."""
+    classes = {w["class"].lower() for w in windows}
+    return [{"name": name, "command": cmd}
+            for name, cmd in cfg["save"]["background_apps"].items()
+            if procs.running(name) and name.lower() not in classes]
 
 
 def monitors_state():
@@ -377,19 +505,25 @@ def monitors_state():
 
 # ---------------------------------------------------------------- snapshot
 
-def take_snapshot():
+def boot_id():
+    return (read("/proc/sys/kernel/random/boot_id") or "").strip()
+
+
+def take_snapshot(cfg):
     procs = Procs()
+    windows = windows_state(procs)
     snap = {
         "version": 1,
         "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "boot_id": (read("/proc/sys/kernel/random/boot_id") or "").strip(),
+        "boot_id": boot_id(),
         "monitors": monitors_state(),
-        "windows": windows_state(procs),
+        "windows": windows,
+        "background": background_state(procs, windows, cfg),
         "chrome": chrome_state(),
         "herdr": herdr_state(procs),
     }
     # Tie chrome windows to Hyprland windows by the active tab's title.
-    titles = {w["title"]: w["address"] for w in snap["windows"] if w.get("kind") == "chrome"}
+    titles = {w["title"]: w["address"] for w in windows if w.get("kind") == "chrome"}
     for prof in snap["chrome"]:
         for cw in prof["windows"]:
             if cw["type"] != "normal":
@@ -402,17 +536,6 @@ def take_snapshot():
     return snap
 
 
-def fingerprint(snap):
-    """Hash of what matters for restoring (ignores pids, times, titles that tick)."""
-    keep = {
-        "windows": [(w["class"], w["workspace"], w.get("url")) for w in snap["windows"]],
-        "chrome": [[t["url"] for t in cw["tabs"]] for p in snap["chrome"] for cw in p["windows"]],
-        "claude": sorted(s["session_id"] for s in iter_claude(snap)),
-        "herdr": [(t["address"], t["cwd"]) for t in (snap["herdr"] or {}).get("terminals", [])],
-    }
-    return hashlib.sha256(json.dumps(keep, sort_keys=True).encode()).hexdigest()[:16]
-
-
 def iter_claude(snap):
     for t in (snap.get("herdr") or {}).get("terminals", []):
         yield from t.get("claude", [])
@@ -420,13 +543,40 @@ def iter_claude(snap):
         yield from w.get("claude", [])
 
 
+def fingerprint(snap):
+    """Hash of what matters for restoring (ignores pids, times, titles that tick)."""
+    keep = {
+        "windows": [(w["class"], w["workspace"], w.get("url")) for w in snap["windows"]],
+        "chrome": [[t["url"] for t in cw["tabs"]] for p in snap["chrome"] for cw in p["windows"]],
+        "claude": sorted(s["session_id"] for s in iter_claude(snap)),
+        "herdr": [(t["address"], t["cwd"]) for t in (snap["herdr"] or {}).get("terminals", [])],
+        "background": [b["name"] for b in snap.get("background", [])],
+    }
+    return hashlib.sha256(json.dumps(keep, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def save(_args):
-    snap = take_snapshot()
+    if (RUN_DIR / "restoring").exists():
+        log("restore in progress, not saving")
+        return
+    # Omarchy's power menu closes every window before rebooting; a snapshot
+    # taken then would be half empty. Keep the last good one instead.
+    if Procs().running("omarchy-system") or subprocess.run(
+            ["systemctl", "is-system-running"], capture_output=True, text=True).stdout.strip() == "stopping":
+        log("session is shutting down, not saving")
+        return
+    cfg = load_config()
+    snap = take_snapshot(cfg)
+    if not snap["windows"]:
+        log("no windows (Hyprland not reachable?), not saving")
+        return
     snap["fingerprint"] = fingerprint(snap)
     SNAP_DIR.mkdir(parents=True, exist_ok=True)
     latest = STATE_DIR / "latest.json"
     prev = read(latest)
-    changed = not prev or json.loads(prev).get("fingerprint") != snap["fingerprint"]
+    prev = json.loads(prev) if prev else {}
+    # a new boot always gets its own snapshot, so the next restore can tell them apart
+    changed = prev.get("fingerprint") != snap["fingerprint"] or prev.get("boot_id") != snap["boot_id"]
 
     tmp = STATE_DIR / ".latest.json.tmp"
     tmp.write_text(json.dumps(snap, indent=2, ensure_ascii=False))
@@ -434,10 +584,323 @@ def save(_args):
     if changed:
         name = time.strftime("%Y%m%d-%H%M%S") + ".json"
         (SNAP_DIR / name).write_text(latest.read_text())
-        for old in sorted(SNAP_DIR.glob("*.json"))[:-KEEP_SNAPSHOTS]:
+        for old in sorted(SNAP_DIR.glob("*.json"))[:-cfg["save"]["keep_snapshots"]]:
             old.unlink()
-    print(f"saved {latest}" + (" (new snapshot)" if changed else " (unchanged)"))
+    log(f"saved {latest}" + (" (new snapshot)" if changed else " (unchanged)"))
 
+
+# ---------------------------------------------------------------- restore
+
+def lua(s):
+    return json.dumps(s, ensure_ascii=False)
+
+
+def dispatch(expr):
+    r = subprocess.run(["hyprctl", "dispatch", expr], capture_output=True, text=True)
+    if r.stdout.strip() != "ok":
+        log(f"  hyprctl: {r.stdout.strip() or r.stderr.strip()} <- {expr}")
+
+
+def exec_on(cmd, workspace):
+    """Launch through Hyprland (so it gets the session's env) onto a workspace."""
+    dispatch(f"hl.dsp.exec_cmd({lua(cmd)}, {{ workspace = {lua(workspace + ' silent')} }})")
+
+
+class Windows:
+    """Hands out Hyprland windows by class, each one to a single taker."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.taken = set()
+
+    def take(self, cls):
+        with self.lock:
+            for c in run_json("hyprctl", "clients", "-j") or []:
+                if c.get("class") == cls and c["address"] not in self.taken \
+                        and "game" not in window_tags(c):
+                    self.taken.add(c["address"])
+                    return c["address"]
+        return None
+
+    def wait(self, cls, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            addr = self.take(cls)
+            if addr:
+                return addr
+            time.sleep(0.5)
+        return None
+
+
+def place(addr, item):
+    win = f"address:{addr}"
+    dispatch(f"hl.dsp.window.move({{ workspace = {lua(item['workspace'])}, follow = false, window = {lua(win)} }})")
+    if item.get("floating"):
+        dispatch(f"hl.dsp.window.float({{ action = \"on\", window = {lua(win)} }})")
+        if item.get("size"):
+            x, y = item["size"]
+            dispatch(f"hl.dsp.window.resize({{ window = {lua(win)}, x = {x}, y = {y} }})")
+        if item.get("at"):
+            x, y = item["at"]
+            dispatch(f"hl.dsp.window.move({{ window = {lua(win)}, x = {x}, y = {y} }})")
+
+
+def browser_command():
+    # omarchy-cmd-default-browser names the real browser; xdg's default is
+    # omarchy-launch-browser, which focuses the window (switching workspace).
+    try:
+        fid = subprocess.run(["omarchy-cmd-default-browser"], capture_output=True,
+                             text=True).stdout.strip()
+    except OSError:
+        fid = ""
+    fid = fid or "google-chrome.desktop"
+    cmd = desktop_exec(fid) or "google-chrome-stable"
+    return shlex.split(cmd)[0]
+
+
+def terminal_command(w, run=None):
+    """Reopen a terminal window in its folder, optionally running a command."""
+    argv = w.get("argv") or ["ghostty"]
+    keep = []
+    for a in argv[1:]:
+        if a in ("-e", "--command") or a.startswith("-e"):
+            break
+        if not a.startswith("--working-directory"):
+            keep.append(a)
+    cwd = w.get("shell_cwd") or w.get("cwd") or str(HOME)
+    # a single-instance ghostty hands the window to the running instance,
+    # which ignores --working-directory: change folder inside the command.
+    shell = os.environ.get("SHELL", "/bin/bash")
+    script = f"cd -- {shlex.quote(cwd)}; " + (f"{run}; " if run else "") + f"exec {shlex.quote(shell)}"
+    cmd = [os.path.basename(argv[0]), *keep, "-e", shell, "-c", script]
+    return shlex.join(cmd)
+
+
+def plan(snap, cfg):
+    """Turn a snapshot into launch items: {class, workspace, command, ...}."""
+    rc = cfg["restore"]
+    skip = [re.compile(p) for p in rc["skip_classes"]]
+    items, notes = [], []
+    browser = browser_command()
+
+    # chrome windows, each placed where its Hyprland window was
+    chrome_ws = {w["address"]: w for w in snap["windows"] if w.get("kind") == "chrome"}
+    spare = [w for w in chrome_ws.values()
+             if w["address"] not in {cw.get("hypr_address") for p in snap["chrome"] for cw in p["windows"]}]
+    for prof in snap["chrome"]:
+        for cw in prof["windows"]:
+            if cw["type"] != "normal":
+                continue
+            w = chrome_ws.get(cw.get("hypr_address")) or (spare.pop(0) if spare else None)
+            urls = [t["url"] for t in cw["tabs"]]
+            args = [browser, "--new-window"]
+            if prof["profile"] != "Default":
+                args.append(f"--profile-directory={prof['profile']}")
+            items.append({
+                "class": "google-chrome", "kind": "chrome",
+                "workspace": w["workspace"] if w else snap["monitors"][0]["active_workspace"],
+                "floating": w and w["floating"], "at": w and w["at"], "size": w and w["size"],
+                "command": shlex.join(args + urls),
+                "label": f"Chrome ({len(urls)} tabs)",
+            })
+
+    for w in snap["windows"]:
+        cls, kind = w["class"], w.get("kind", "app")
+        if kind == "chrome":
+            continue
+        if rc["skip_games"] and w.get("game"):
+            notes.append(f"skip game {cls}")
+            continue
+        if any(p.search(cls) for p in skip):
+            notes.append(f"skip {cls} (skip_classes)")
+            continue
+        item = {k: w.get(k) for k in ("class", "workspace", "floating", "at", "size", "exe")}
+        item["kind"] = kind
+        claude = w.get("claude") or []
+        if kind == "webapp":
+            item["command"] = shlex.join(["omarchy-launch-webapp", w["url"]])
+        elif kind == "terminal" and cls == AGENT_CLASS:
+            if claude and rc["claude"]:
+                s = claude[0]
+                item["command"] = f"cd -- {shlex.quote(s['cwd'] or str(HOME))} && omarchy-agent --session {shlex.quote(s['session_id'])}"
+                item["label"] = f"Omarchy agent (claude: {s['name'] or s['session_id']})"
+            else:
+                item["command"] = "omarchy-agent"
+        elif kind == "terminal":
+            run = claude_command(claude[0]) if claude and rc["claude"] else None
+            item["command"] = terminal_command(w, run)
+            if run:
+                item["label"] = f"{cls} (claude: {claude[0]['name'] or claude[0]['session_id']})"
+        else:
+            exe = desktop_exec(w["desktop_file"]) if w.get("desktop_file") else None
+            item["command"] = exe or shlex.join(w.get("argv") or [])
+            # an app started by autostart (Spotify for Vitrola) just gets moved
+            item["maybe_autostarted"] = True
+        if not item["command"]:
+            notes.append(f"skip {cls}: no way to launch it")
+            continue
+        item.setdefault("label", cls)
+        items.append(item)
+
+    background = [b for b in snap.get("background", [])]
+
+    herdr = []
+    if rc["claude"]:
+        for t in (snap.get("herdr") or {}).get("terminals", []):
+            for s in t.get("claude", []):
+                herdr.append({"address": t["address"], "where": t.get("where"),
+                              "name": s.get("name"), "command": claude_command(s)})
+    return items, background, herdr, notes
+
+
+def pick_snapshot(force):
+    current = boot_id()
+    candidates = [STATE_DIR / "latest.json"] + sorted(SNAP_DIR.glob("*.json"), reverse=True)
+    for path in candidates:
+        data = read(path)
+        if not data:
+            continue
+        snap = json.loads(data)
+        if force or snap.get("boot_id") != current:
+            return path, snap
+    return None, None
+
+
+def notify(cfg, body):
+    if cfg["restore"]["notify"]:
+        subprocess.run(["notify-send", "-a", "retomar", "Retomar", body], capture_output=True)
+
+
+def wait_hyprland(timeout=60):
+    end = time.time() + timeout
+    while time.time() < end:
+        if run_json("hyprctl", "monitors", "-j"):
+            return True
+        time.sleep(1)
+    return False
+
+
+def resume_herdr(entries, timeout, results):
+    """After a reboot herdr-core gives each terminal a shell at the same address."""
+    hc = hc_bin()
+    pending = list(entries)
+    end = time.time() + timeout
+    while pending and time.time() < end:
+        for e in list(pending):
+            t = run_json(hc, "get", e["address"])
+            if not t or t.get("state") != "live":
+                continue
+            fg = (t.get("foreground") or {}).get("name")
+            if fg in ("bash", "zsh", "fish", "sh"):
+                subprocess.run([hc, "send", e["address"], e["command"]], capture_output=True)
+                results.append(f"herdr {e['address']}: claude {e['name'] or ''}")
+            else:
+                log(f"  herdr {e['address']} runs {fg}, left alone")
+            pending.remove(e)
+        time.sleep(1)
+    for e in pending:
+        log(f"  herdr {e['address']} never came back")
+
+
+def restore(args):
+    cfg = load_config()
+    dry, force, login = "--dry-run" in args, "--force" in args, "--login" in args
+    if login and not cfg["restore"]["on_login"]:
+        log("restore.on_login is off")
+        return
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    done_marker = RUN_DIR / "restored"
+    if done_marker.exists() and not force and not dry:
+        log("already restored this boot (use --force)")
+        return
+
+    if "--snapshot" in args:
+        path = Path(args[args.index("--snapshot") + 1])
+        snap = json.loads(path.read_text())
+    else:
+        path, snap = pick_snapshot(force)
+    if not snap:
+        log("no snapshot from a previous boot")
+        return
+
+    items, background, herdr, notes = plan(snap, cfg)
+    log(f"snapshot {path} ({snap['time']})")
+    for n in notes:
+        log(f"  {n}")
+    for b in background:
+        log(f"  background {b['name']}: {b['command']}")
+    for it in items:
+        log(f"  [{it['workspace']}] {it['label']}: {it['command']}")
+    for h in herdr:
+        log(f"  herdr {h['address']} ({h['where']}): {h['command']}")
+    if dry:
+        return
+
+    if not wait_hyprland():
+        log("Hyprland not reachable")
+        sys.exit(1)
+    done_marker.touch()
+    restoring = RUN_DIR / "restoring"
+    restoring.touch()
+    try:
+        do_restore(snap, cfg, items, background, herdr, "--only-new" in args)
+    finally:
+        restoring.unlink(missing_ok=True)
+
+
+def do_restore(snap, cfg, items, background, herdr, only_new=False):
+    notify(cfg, f"Restaurando a sessão de {snap['time'][:16].replace('T', ' ')}…")
+    timeout = cfg["restore"]["window_timeout"]
+    results, missing = [], []
+    procs = Procs()
+
+    for b in background:
+        if not procs.running(b["name"]):
+            exec_on(b["command"], snap["monitors"][0]["active_workspace"] if snap["monitors"] else "1")
+            results.append(b["name"])
+
+    wins = Windows()
+    if only_new:
+        wins.taken = {c["address"] for c in run_json("hyprctl", "clients", "-j") or []}
+
+    def run_class(group):
+        for it in group:
+            addr = wins.take(it["class"])
+            if not addr and it.get("maybe_autostarted") and it.get("exe") and \
+                    any(Procs.exe(p) == it["exe"] for p in Procs().comm):
+                addr = wins.wait(it["class"], 20)
+            if not addr:
+                exec_on(it["command"], it["workspace"])
+                addr = wins.wait(it["class"], timeout)
+            if addr:
+                place(addr, it)
+                results.append(it["label"])
+            else:
+                missing.append(it["label"])
+
+    groups = {}
+    for it in items:
+        groups.setdefault(it["class"], []).append(it)
+    threads = [threading.Thread(target=run_class, args=(g,)) for g in groups.values()]
+    if herdr:
+        threads.append(threading.Thread(target=resume_herdr, args=(herdr, timeout, results)))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # put each monitor back on the workspace it was showing
+    for m in sorted(snap["monitors"], key=lambda m: m.get("focused")):
+        dispatch(f"hl.dsp.focus({{ workspace = {lua(m['active_workspace'])} }})")
+
+    log(f"restored {len(results)}, missing {len(missing)}: {missing}")
+    msg = f"{len(results)} itens restaurados."
+    if missing:
+        msg += f"\nNão abriram: {', '.join(missing)}"
+    notify(cfg, msg)
+
+
+# ---------------------------------------------------------------- show
 
 def show(args):
     path = Path(args[0]) if args else STATE_DIR / "latest.json"
@@ -446,7 +909,10 @@ def show(args):
     print("\nWindows:")
     for w in snap["windows"]:
         extra = w.get("url") or w.get("desktop_file") or " ".join(w["argv"][:1])
-        print(f"  [{w['workspace']:>16}] {w['class']:<34} {extra}")
+        game = "  (game)" if w.get("game") else ""
+        print(f"  [{w['workspace']:>16}] {w['class']:<34} {extra}{game}")
+    for b in snap.get("background", []):
+        print(f"  [      background] {b['name']:<34} {b['command']}")
     for prof in snap["chrome"]:
         print(f"\nChrome ({prof['profile']}):")
         for cw in prof["windows"]:
@@ -469,7 +935,7 @@ def show(args):
 
 
 def main():
-    cmds = {"save": save, "show": show}
+    cmds = {"save": save, "show": show, "restore": restore}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__.strip())
         sys.exit(2)

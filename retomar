@@ -51,6 +51,8 @@ DEFAULTS = {
         "skip_classes": [],        # regexes matched against the window class
         "claude": True,            # resume Claude Code sessions
         "window_timeout": 90,      # seconds to wait for each window to appear
+        "follow_seconds": int(os.environ.get("RETOMAR_FOLLOW", 240)),     # keep moving an app's later windows (Steam's
+                                   # main window comes after its updater)
         "notify": True,
     },
 }
@@ -83,8 +85,11 @@ def read(path, binary=False):
         return None
 
 
+T0 = time.time()
+
+
 def log(msg):
-    print(msg, flush=True)
+    print(f"{time.time() - T0:6.1f}s {msg}", flush=True)
 
 
 class Procs:
@@ -616,9 +621,12 @@ class Windows:
     def take(self, cls):
         with self.lock:
             for c in run_json("hyprctl", "clients", "-j") or []:
-                if c.get("class") == cls and c["address"] not in self.taken \
+                # Hyprland reuses a closed window's address for the next one
+                # (Steam's updater, then its main window): track stableId.
+                key = c.get("stableId") or c["address"]
+                if c.get("class") == cls and key not in self.taken \
                         and "game" not in window_tags(c):
-                    self.taken.add(c["address"])
+                    self.taken.add(key)
                     return c["address"]
         return None
 
@@ -791,9 +799,12 @@ def resume_herdr(entries, timeout, results):
             if not t or t.get("state") != "live":
                 continue
             fg = (t.get("foreground") or {}).get("name")
+            if not fg:
+                continue  # the core is still bringing the terminal back
             if fg in ("bash", "zsh", "fish", "sh"):
                 subprocess.run([hc, "send", e["address"], e["command"]], capture_output=True)
                 results.append(f"herdr {e['address']}: claude {e['name'] or ''}")
+                log(f"  herdr {e['address']}: resumed claude {e['name'] or ''}")
             else:
                 log(f"  herdr {e['address']} runs {fg}, left alone")
             pending.remove(e)
@@ -861,7 +872,10 @@ def do_restore(snap, cfg, items, background, herdr, only_new=False):
 
     wins = Windows()
     if only_new:
-        wins.taken = {c["address"] for c in run_json("hyprctl", "clients", "-j") or []}
+        wins.taken = {c.get("stableId") or c["address"] for c in run_json("hyprctl", "clients", "-j") or []}
+
+    follow = []  # (class, item, until): later windows of these go to the item's workspace
+    follow_secs = cfg["restore"]["follow_seconds"]
 
     def run_class(group):
         for it in group:
@@ -875,15 +889,21 @@ def do_restore(snap, cfg, items, background, herdr, only_new=False):
             if addr:
                 place(addr, it)
                 results.append(it["label"])
+                log(f"  [{it['workspace']}] {it['label']} placed")
             else:
                 missing.append(it["label"])
+                log(f"  [{it['workspace']}] {it['label']} did not show up yet")
+            # Chrome and terminal windows you open meanwhile must stay put, so
+            # only apps with a single window to restore are followed.
+            if it["kind"] in ("app", "herdr") and len(group) == 1:
+                follow.append((it["class"], it, time.time() + follow_secs))
 
     groups = {}
     for it in items:
         groups.setdefault(it["class"], []).append(it)
     threads = [threading.Thread(target=run_class, args=(g,)) for g in groups.values()]
     if herdr:
-        threads.append(threading.Thread(target=resume_herdr, args=(herdr, timeout, results)))
+        threads.append(threading.Thread(target=resume_herdr, args=(herdr, max(timeout, 180), results)))
     for t in threads:
         t.start()
     for t in threads:
@@ -896,8 +916,18 @@ def do_restore(snap, cfg, items, background, herdr, only_new=False):
     log(f"restored {len(results)}, missing {len(missing)}: {missing}")
     msg = f"{len(results)} itens restaurados."
     if missing:
-        msg += f"\nNão abriram: {', '.join(missing)}"
+        msg += f"\nAinda abrindo: {', '.join(missing)}"
     notify(cfg, msg)
+
+    while follow:
+        now = time.time()
+        follow = [f for f in follow if f[2] > now]
+        for cls, it, _ in follow:
+            addr = wins.take(cls)
+            if addr:
+                place(addr, it)
+                log(f"  late window of {it['label']} moved to {it['workspace']}")
+        time.sleep(1)
 
 
 # ---------------------------------------------------------------- show

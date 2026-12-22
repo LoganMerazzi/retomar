@@ -7,6 +7,8 @@ skip_games = true        # leave out windows Omarchy tags "game" (the launcher s
 skip_classes = []        # regexes on the window class, e.g. ["^Spotify$"]
 claude = true            # resume Claude Code sessions (Herdr, Omarchy agent, terminals)
 window_timeout = 90      # seconds to wait for each window to appear
+follow_seconds = 240     # keep moving an app's later windows to its workspace (Steam's
+                         # main window only comes after its updater)
 notify = true            # desktop notification when restoring starts and ends
 
 [save]

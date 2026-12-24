@@ -514,6 +514,30 @@ def boot_id():
     return (read("/proc/sys/kernel/random/boot_id") or "").strip()
 
 
+def match_chrome_windows(snap):
+    """Tie Chrome's windows to Hyprland's by the active tab's title, and drop
+    the ones no longer on screen: Chrome doesn't log the closing of its last
+    normal window while a web app keeps it running."""
+    free = [w for w in snap["windows"] if w.get("kind") == "chrome"]
+    # Active and newest first, so a closed window can't claim a live one's place.
+    normal = [cw for prof in snap["chrome"] for cw in prof["windows"] if cw["type"] == "normal"]
+    normal = sorted(reversed(normal), key=lambda cw: not cw["active"])
+    unmatched = []
+    for cw in normal:
+        t = cw["tabs"][cw["selected_tab"]]["title"]
+        w = next((w for suffix in (" - Google Chrome", "") for w in free
+                  if w["title"] == t + suffix), None)
+        if w:
+            cw["hypr_address"] = w["address"]
+            free.remove(w)
+        else:
+            unmatched.append(cw)
+    # Titles can lag behind the session file: keep as many as there are windows left.
+    gone = {id(cw) for cw in unmatched[len(free):]}
+    for prof in snap["chrome"]:
+        prof["windows"] = [cw for cw in prof["windows"] if id(cw) not in gone]
+
+
 def take_snapshot(cfg):
     procs = Procs()
     windows = windows_state(procs)
@@ -527,17 +551,7 @@ def take_snapshot(cfg):
         "chrome": chrome_state(),
         "herdr": herdr_state(procs),
     }
-    # Tie chrome windows to Hyprland windows by the active tab's title.
-    titles = {w["title"]: w["address"] for w in windows if w.get("kind") == "chrome"}
-    for prof in snap["chrome"]:
-        for cw in prof["windows"]:
-            if cw["type"] != "normal":
-                continue
-            t = cw["tabs"][cw["selected_tab"]]["title"]
-            for suffix in (" - Google Chrome", ""):
-                if t + suffix in titles:
-                    cw["hypr_address"] = titles[t + suffix]
-                    break
+    match_chrome_windows(snap)
     return snap
 
 
@@ -813,7 +827,24 @@ def resume_herdr(entries, timeout, results):
         log(f"  herdr {e['address']} never came back")
 
 
+RESTORE_OPTIONS = {"--dry-run", "--force", "--snapshot", "--only-new", "--login"}
+
+
+def check_restore_args(args):
+    """A mistyped --dry-run must not turn into a real restore."""
+    rest = list(args)
+    if "--snapshot" in rest:
+        i = rest.index("--snapshot")
+        if i + 1 >= len(rest) or rest[i + 1].startswith("--"):
+            sys.exit("retomar restore: --snapshot needs a file")
+        del rest[i:i + 2]
+    unknown = [a for a in rest if a not in RESTORE_OPTIONS]
+    if unknown:
+        sys.exit(f"retomar restore: unknown option {unknown[0]} (see retomar --help)")
+
+
 def restore(args):
+    check_restore_args(args)
     cfg = load_config()
     dry, force, login = "--dry-run" in args, "--force" in args, "--login" in args
     if login and not cfg["restore"]["on_login"]:
@@ -966,6 +997,9 @@ def show(args):
 
 def main():
     cmds = {"save": save, "show": show, "restore": restore}
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(__doc__.strip())
+        return
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__.strip())
         sys.exit(2)
